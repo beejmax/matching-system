@@ -8,6 +8,8 @@ venv/
 env/
 matches.csv
 matches.json
+matcher_model.json
 scored_pairs.csv
 scored_pairs.json
+errors.csv
 upwork.txt

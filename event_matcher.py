@@ -23,6 +23,11 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+try:
+    from rapidfuzz import fuzz
+except ImportError:  # pragma: no cover - exercised when optional deps are absent.
+    fuzz = None
+
 
 SOURCE_KEYS = ("source", "platform", "venue", "exchange")
 ID_KEYS = ("event_id", "id", "ticker", "slug", "market_id", "condition_id")
@@ -147,6 +152,152 @@ TOKEN_EXPANSIONS = {
     "gdp": ("economy",),
 }
 
+DOMAIN_KEYWORDS = {
+    "crypto": {"bitcoin", "btc", "ethereum", "eth", "crypto", "solana", "xrp"},
+    "economy": {
+        "cpi",
+        "economy",
+        "fed",
+        "federal",
+        "fomc",
+        "gdp",
+        "inflation",
+        "interest",
+        "jobs",
+        "payroll",
+        "recession",
+        "reserve",
+        "unemployment",
+    },
+    "elections": {
+        "ballot",
+        "congress",
+        "democrat",
+        "election",
+        "electoral",
+        "nominee",
+        "president",
+        "presidential",
+        "republican",
+        "senate",
+        "trump",
+    },
+    "sports": {
+        "championship",
+        "chiefs",
+        "eagles",
+        "nfl",
+        "nba",
+        "nhl",
+        "mlb",
+        "soccer",
+        "super",
+        "bowl",
+        "world",
+        "cup",
+    },
+    "weather": {"hurricane", "rain", "snow", "storm", "temperature", "weather"},
+}
+
+METRIC_KEYWORDS = {
+    "cpi_inflation": {"cpi", "inflation", "yoy"},
+    "election_win": {
+        "election",
+        "electoral",
+        "nominee",
+        "president",
+        "presidential",
+        "senate",
+        "win",
+    },
+    "fed_rate": {"fed", "federal", "fomc", "rate", "reserve"},
+    "gdp": {"gdp"},
+    "sports_title": {"championship", "super", "bowl", "world", "cup", "win"},
+    "price": {"price", "marketcap", "cap", "dollar", "usd", "bitcoin", "btc", "eth"},
+    "weather": {"hurricane", "rain", "snow", "storm", "temperature"},
+}
+
+GEOGRAPHY_ALIASES = {
+    "america": "us",
+    "american": "us",
+    "california": "california",
+    "ca": "california",
+    "canada": "canada",
+    "china": "china",
+    "europe": "europe",
+    "eu": "europe",
+    "florida": "florida",
+    "new york": "new york",
+    "ny": "new york",
+    "uk": "uk",
+    "united kingdom": "uk",
+    "united states": "us",
+    "u s": "us",
+    "us": "us",
+    "usa": "us",
+}
+
+COMPARATOR_ALIASES = {
+    "above": "greater",
+    "below": "less",
+    "exceed": "greater",
+    "greater": "greater",
+    "less": "less",
+    "over": "greater",
+    "under": "less",
+}
+
+GENERIC_ENTITY_TOKENS = {
+    "cpi",
+    "election",
+    "fed",
+    "fomc",
+    "gdp",
+    "march",
+    "market",
+    "nfl",
+    "presidential",
+    "super",
+    "bowl",
+    "us",
+    "u",
+    "s",
+    "will",
+    "yoy",
+}
+
+DEFAULT_FEATURE_WEIGHTS = {
+    "title_token_jaccard": 0.12,
+    "title_token_containment": 0.11,
+    "all_text_token_jaccard": 0.08,
+    "char_ngram_cosine": 0.08,
+    "sequence_ratio": 0.05,
+    "fuzzy_ratio": 0.05,
+    "fuzzy_partial_ratio": 0.05,
+    "fuzzy_token_sort_ratio": 0.06,
+    "fuzzy_token_set_ratio": 0.10,
+    "tag_jaccard": 0.04,
+    "date_score": 0.08,
+    "number_score": 0.05,
+    "entity_jaccard": 0.08,
+    "entity_containment": 0.06,
+    "domain_score": 0.04,
+    "metric_score": 0.07,
+    "geography_score": 0.03,
+    "comparator_score": 0.02,
+    "embedding_similarity": 0.13,
+}
+
+FEATURE_PENALTIES = {
+    "date_conflict": 0.18,
+    "number_conflict": 0.12,
+    "domain_conflict": 0.07,
+    "metric_conflict": 0.08,
+    "entity_conflict": 0.08,
+    "comparator_conflict": 0.05,
+    "geography_conflict": 0.05,
+}
+
 MONTHS = {
     "jan": "01",
     "january": "01",
@@ -210,6 +361,51 @@ class MatchResult:
     cluster_id: str = ""
 
 
+@dataclass(frozen=True)
+class EventSignature:
+    entities: frozenset[str]
+    domains: frozenset[str]
+    metrics: frozenset[str]
+    geographies: frozenset[str]
+    comparators: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ScoringModel:
+    feature_names: tuple[str, ...]
+    weights: dict[str, float]
+    intercept: float = 0.0
+    threshold: float | None = None
+    review_threshold: float | None = None
+
+
+class EmbeddingScorer:
+    """Lazy sentence-transformer wrapper with an in-process text cache."""
+
+    def __init__(self, model_name: str) -> None:
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as exc:  # pragma: no cover - optional dependency.
+            raise RuntimeError(
+                "Install sentence-transformers or omit --embeddings."
+            ) from exc
+
+        self.model = SentenceTransformer(model_name)
+        self.cache: dict[str, list[float]] = {}
+
+    def similarity(self, left: str, right: str) -> float:
+        left_vec = self._encode(left)
+        right_vec = self._encode(right)
+        return vector_cosine(left_vec, right_vec)
+
+    def _encode(self, text: str) -> list[float]:
+        text = normalize_text(text)
+        if text not in self.cache:
+            vector = self.model.encode(text, normalize_embeddings=True)
+            self.cache[text] = [float(value) for value in vector]
+        return self.cache[text]
+
+
 class UnionFind:
     def __init__(self, items: Iterable[str]) -> None:
         self.parent = {item: item for item in items}
@@ -249,14 +445,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--threshold",
         type=float,
-        default=0.78,
-        help="Score at or above this value is labeled match. Default: 0.78",
+        default=None,
+        help="Score at or above this value is labeled match. Default: model value or 0.78",
     )
     parser.add_argument(
         "--review-threshold",
         type=float,
-        default=0.62,
-        help="Score at or above this value is labeled review. Default: 0.62",
+        default=None,
+        help="Score at or above this value is labeled review. Default: model value or 0.62",
     )
     parser.add_argument(
         "--all-pairs",
@@ -279,6 +475,26 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="Keep only the best K candidates per left-side event. 0 keeps all.",
     )
+    parser.add_argument(
+        "--candidate-neighbors",
+        type=int,
+        default=25,
+        help="For large inputs, add top-N TF-IDF nearest-neighbor candidates. 0 disables.",
+    )
+    parser.add_argument(
+        "--model",
+        help="Optional JSON scoring model created by train_matcher.py.",
+    )
+    parser.add_argument(
+        "--embeddings",
+        action="store_true",
+        help="Add a sentence-transformer semantic similarity feature.",
+    )
+    parser.add_argument(
+        "--embedding-model",
+        default="sentence-transformers/all-MiniLM-L6-v2",
+        help="Sentence-transformer model name used with --embeddings.",
+    )
 
     args = parser.parse_args(argv)
 
@@ -290,14 +506,33 @@ def main(argv: list[str] | None = None) -> int:
     if len(events) < 2:
         parser.error("Need at least two events to compare.")
 
+    scoring_model = load_scoring_model(Path(args.model)) if args.model else None
+    embedding_scorer = (
+        EmbeddingScorer(args.embedding_model) if args.embeddings else None
+    )
+    threshold = args.threshold
+    if threshold is None:
+        threshold = scoring_model.threshold if scoring_model else None
+    if threshold is None:
+        threshold = 0.78
+
+    review_threshold = args.review_threshold
+    if review_threshold is None:
+        review_threshold = scoring_model.review_threshold if scoring_model else None
+    if review_threshold is None:
+        review_threshold = 0.62
+
     results = find_matches(
         events,
-        threshold=args.threshold,
-        review_threshold=args.review_threshold,
+        threshold=threshold,
+        review_threshold=review_threshold,
         include_same_source=args.include_same_source,
         full_scan=args.full_scan,
         emit_all=args.all_pairs,
         top_k=args.top_k,
+        candidate_neighbors=args.candidate_neighbors,
+        scoring_model=scoring_model,
+        embedding_scorer=embedding_scorer,
     )
 
     output_format = args.format or infer_output_format(args.output)
@@ -407,14 +642,25 @@ def find_matches(
     full_scan: bool = False,
     emit_all: bool = False,
     top_k: int = 0,
+    candidate_neighbors: int = 25,
+    scoring_model: ScoringModel | None = None,
+    embedding_scorer: EmbeddingScorer | None = None,
 ) -> list[MatchResult]:
     pairs = candidate_pairs(
         events,
         include_same_source=include_same_source,
         full_scan=full_scan,
+        candidate_neighbors=candidate_neighbors,
     )
     scored = [
-        score_pair(events[left], events[right], threshold, review_threshold)
+        score_pair(
+            events[left],
+            events[right],
+            threshold,
+            review_threshold,
+            scoring_model=scoring_model,
+            embedding_scorer=embedding_scorer,
+        )
         for left, right in pairs
     ]
 
@@ -441,6 +687,7 @@ def candidate_pairs(
     events: list[Event],
     include_same_source: bool = False,
     full_scan: bool = False,
+    candidate_neighbors: int = 25,
 ) -> list[tuple[int, int]]:
     if full_scan or len(events) <= 250:
         return [
@@ -455,13 +702,56 @@ def candidate_pairs(
             blocks[key].add(idx)
 
     pairs: set[tuple[int, int]] = set()
+    max_block_size = max(50, min(500, len(events) // 20))
     for indexes in blocks.values():
-        if len(indexes) > 500:
+        if len(indexes) > max_block_size:
             continue
         for left, right in combinations(sorted(indexes), 2):
             if include_same_source or events[left].source != events[right].source:
                 pairs.add((left, right))
+    if candidate_neighbors > 0:
+        pairs.update(
+            tfidf_candidate_pairs(
+                events,
+                candidate_neighbors=candidate_neighbors,
+                include_same_source=include_same_source,
+            )
+        )
     return sorted(pairs)
+
+
+def tfidf_candidate_pairs(
+    events: list[Event],
+    candidate_neighbors: int,
+    include_same_source: bool = False,
+) -> set[tuple[int, int]]:
+    try:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.neighbors import NearestNeighbors
+    except ImportError:
+        return set()
+
+    if len(events) < 2:
+        return set()
+
+    texts = [normalize_text(event.all_text) for event in events]
+    vectorizer = TfidfVectorizer(ngram_range=(1, 2), min_df=1)
+    matrix = vectorizer.fit_transform(texts)
+    neighbor_count = min(len(events), max(candidate_neighbors + 1, 2))
+    nearest = NearestNeighbors(metric="cosine", algorithm="brute")
+    nearest.fit(matrix)
+    _, indexes = nearest.kneighbors(matrix, n_neighbors=neighbor_count)
+
+    pairs = set()
+    for left, neighbors in enumerate(indexes):
+        for right in neighbors:
+            right = int(right)
+            if left == right:
+                continue
+            if not include_same_source and events[left].source == events[right].source:
+                continue
+            pairs.add(tuple(sorted((left, right))))
+    return pairs
 
 
 def blocking_keys(event: Event) -> set[str]:
@@ -479,6 +769,14 @@ def blocking_keys(event: Event) -> set[str]:
             keys.add(f"y:{date_token[:4]}")
     for number in profile["numbers"]:
         keys.add(f"n:{number}")
+    signature = profile["signature"]
+    for entity in signature.entities:
+        if len(entity) >= 4:
+            keys.add(f"e:{entity}")
+    for metric in signature.metrics:
+        keys.add(f"m:{metric}")
+    for geo in signature.geographies:
+        keys.add(f"geo:{geo}")
     return keys or {f"fallback:{event.source}"}
 
 
@@ -487,59 +785,23 @@ def score_pair(
     right: Event,
     threshold: float,
     review_threshold: float,
+    scoring_model: ScoringModel | None = None,
+    embedding_scorer: EmbeddingScorer | None = None,
 ) -> MatchResult:
     left_profile = profile_event(left)
     right_profile = profile_event(right)
 
-    title_token_score = jaccard(
-        left_profile["title_tokens"], right_profile["title_tokens"]
+    feature_values = extract_pair_features_from_profiles(
+        left_profile,
+        right_profile,
+        left,
+        right,
+        embedding_scorer=embedding_scorer,
     )
-    title_containment_score = containment_score(
-        left_profile["title_tokens"], right_profile["title_tokens"]
-    )
-    full_text_token_score = jaccard(
-        left_profile["all_tokens"], right_profile["all_tokens"]
-    )
-    char_score = cosine_similarity(
-        left_profile["char_ngrams"], right_profile["char_ngrams"]
-    )
-    sequence_score = SequenceMatcher(
-        None, left_profile["title_text"], right_profile["title_text"]
-    ).ratio()
-    tag_score = jaccard(left_profile["tag_tokens"], right_profile["tag_tokens"])
-    date_score = None
-    number_score = None
-
-    features = [
-        FeatureScore("title_tokens", title_token_score, 0.24),
-        FeatureScore("title_containment", title_containment_score, 0.18),
-        FeatureScore("all_text_tokens", full_text_token_score, 0.16),
-        FeatureScore("char_ngrams", char_score, 0.19),
-        FeatureScore("sequence", sequence_score, 0.11),
-    ]
-
-    if left_profile["tag_tokens"] or right_profile["tag_tokens"]:
-        features.append(FeatureScore("tags", tag_score, 0.06))
-
-    if left_profile["dates"] or right_profile["dates"]:
-        date_score = soft_set_score(left_profile["dates"], right_profile["dates"])
-        features.append(FeatureScore("dates", date_score, 0.06))
-
-    if left_profile["numbers"] or right_profile["numbers"]:
-        number_score = number_set_score(left_profile["numbers"], right_profile["numbers"])
-        features.append(FeatureScore("numbers", number_score, 0.04))
-
-    score = weighted_average(features)
-    bonus = agreement_bonus(
-        title_token_score,
-        title_containment_score,
-        full_text_token_score,
-        tag_score,
-        date_score,
-        number_score,
-    )
-    score += bonus
-    score -= contradiction_penalty(left_profile, right_profile)
+    if scoring_model:
+        score = score_with_model(feature_values, scoring_model)
+    else:
+        score = heuristic_score(feature_values)
     score = clamp(score, 0.0, 1.0)
 
     if score >= threshold:
@@ -554,9 +816,74 @@ def score_pair(
         right=right,
         score=score,
         label=label,
-        features=tuple(features),
-        explanation=build_explanation(left_profile, right_profile, features, bonus),
+        features=feature_scores_from_values(feature_values),
+        explanation=build_explanation(left_profile, right_profile, feature_values),
     )
+
+
+def extract_pair_features(
+    left: Event,
+    right: Event,
+    embedding_scorer: EmbeddingScorer | None = None,
+) -> dict[str, float]:
+    return extract_pair_features_from_profiles(
+        profile_event(left),
+        profile_event(right),
+        left,
+        right,
+        embedding_scorer=embedding_scorer,
+    )
+
+
+def extract_pair_features_from_profiles(
+    left_profile: dict[str, Any],
+    right_profile: dict[str, Any],
+    left: Event,
+    right: Event,
+    embedding_scorer: EmbeddingScorer | None = None,
+) -> dict[str, float]:
+    title_a = left_profile["title_text"]
+    title_b = right_profile["title_text"]
+    fuzzy_scores = fuzzy_text_scores(title_a, title_b)
+    date_score, date_conflict = date_compatibility_score(
+        left_profile["dates"], right_profile["dates"]
+    )
+    number_score, number_conflict = number_compatibility_score(
+        left_profile["numbers"], right_profile["numbers"]
+    )
+    signature_features = signature_similarity(
+        left_profile["signature"], right_profile["signature"]
+    )
+
+    features = {
+        "title_token_jaccard": jaccard(
+            left_profile["title_tokens"], right_profile["title_tokens"]
+        ),
+        "title_token_containment": containment_score(
+            left_profile["title_tokens"], right_profile["title_tokens"]
+        ),
+        "all_text_token_jaccard": jaccard(
+            left_profile["all_tokens"], right_profile["all_tokens"]
+        ),
+        "char_ngram_cosine": cosine_similarity(
+            left_profile["char_ngrams"], right_profile["char_ngrams"]
+        ),
+        "sequence_ratio": SequenceMatcher(None, title_a, title_b).ratio(),
+        "tag_jaccard": jaccard(left_profile["tag_tokens"], right_profile["tag_tokens"]),
+        "date_score": date_score,
+        "date_conflict": date_conflict,
+        "number_score": number_score,
+        "number_conflict": number_conflict,
+        **fuzzy_scores,
+        **signature_features,
+    }
+
+    if embedding_scorer:
+        features["embedding_similarity"] = embedding_scorer.similarity(
+            left.all_text, right.all_text
+        )
+
+    return features
 
 
 def profile_event(event: Event) -> dict[str, Any]:
@@ -569,6 +896,7 @@ def profile_event(event: Event) -> dict[str, Any]:
     tag_tokens = set(tokens(tag_text))
     dates = extract_dates(date_text)
     numbers = extract_numbers(date_text)
+    signature = extract_signature(event, all_tokens, tag_tokens)
 
     return {
         "title_text": title_text,
@@ -579,6 +907,7 @@ def profile_event(event: Event) -> dict[str, Any]:
         "dates": dates,
         "numbers": numbers,
         "char_ngrams": char_ngrams(title_text),
+        "signature": signature,
     }
 
 
@@ -703,6 +1032,169 @@ def extract_numbers(text: str) -> set[str]:
     return numbers
 
 
+def extract_signature(
+    event: Event,
+    all_tokens: set[str],
+    tag_tokens: set[str],
+) -> EventSignature:
+    text = normalize_text(event.all_text)
+    domains = {
+        domain
+        for domain, keywords in DOMAIN_KEYWORDS.items()
+        if all_tokens & keywords or tag_tokens & keywords
+    }
+    metrics = extract_metrics(all_tokens, domains)
+    geographies = extract_geographies(text)
+    comparators = {
+        COMPARATOR_ALIASES[token]
+        for token in all_tokens
+        if token in COMPARATOR_ALIASES
+    }
+    entities = extract_entity_terms(event)
+
+    return EventSignature(
+        entities=frozenset(entities),
+        domains=frozenset(domains),
+        metrics=frozenset(metrics),
+        geographies=frozenset(geographies),
+        comparators=frozenset(comparators),
+    )
+
+
+def extract_geographies(text: str) -> set[str]:
+    geographies = set()
+    padded = f" {text} "
+    for alias, canonical in GEOGRAPHY_ALIASES.items():
+        normalized_alias = normalize_text(alias)
+        if f" {normalized_alias} " in padded:
+            geographies.add(canonical)
+    return geographies
+
+
+def extract_metrics(all_tokens: set[str], domains: set[str]) -> set[str]:
+    metrics = set()
+    if {"cpi", "inflation", "yoy"} & all_tokens:
+        metrics.add("cpi_inflation")
+    if "elections" in domains and {"election", "nominee", "presidential", "senate", "win"} & all_tokens:
+        metrics.add("election_win")
+    if {"fed", "federal", "fomc", "reserve"} & all_tokens and "rate" in all_tokens:
+        metrics.add("fed_rate")
+    if "gdp" in all_tokens:
+        metrics.add("gdp")
+    if "sports" in domains and {"championship", "super", "bowl", "cup", "win"} & all_tokens:
+        metrics.add("sports_title")
+    if {"price", "marketcap", "bitcoin", "btc", "ethereum", "eth"} & all_tokens:
+        metrics.add("price")
+    if "weather" in domains:
+        metrics.add("weather")
+    return metrics
+
+
+def extract_entity_terms(event: Event) -> set[str]:
+    terms = set()
+    raw_text = " ".join([event.title, event.description])
+    for phrase in re.findall(
+        r"\b(?:[A-Z][a-z]+|[A-Z]{2,})(?:\s+(?:[A-Z][a-z]+|[A-Z]{2,}))*\b",
+        raw_text,
+    ):
+        normalized_phrase = normalize_text(phrase)
+        phrase_tokens = [
+            token
+            for token in tokens(normalized_phrase)
+            if token not in GENERIC_ENTITY_TOKENS and len(token) >= 3
+        ]
+        if not phrase_tokens:
+            continue
+        if len(phrase_tokens) > 1:
+            terms.add(" ".join(phrase_tokens))
+        terms.update(phrase_tokens)
+
+    # Add useful lower-case entities often written without full proper casing.
+    normalized = normalize_text(raw_text)
+    for candidate in ("bitcoin", "btc", "ethereum", "eth", "chiefs", "eagles", "trump"):
+        if re.search(rf"\b{re.escape(candidate)}\b", normalized):
+            terms.add(TOKEN_ALIASES.get(candidate, candidate))
+    return terms
+
+
+def fuzzy_text_scores(left: str, right: str) -> dict[str, float]:
+    if fuzz:
+        return {
+            "fuzzy_ratio": fuzz.ratio(left, right) / 100,
+            "fuzzy_partial_ratio": fuzz.partial_ratio(left, right) / 100,
+            "fuzzy_token_sort_ratio": fuzz.token_sort_ratio(left, right) / 100,
+            "fuzzy_token_set_ratio": fuzz.token_set_ratio(left, right) / 100,
+        }
+
+    ratio = SequenceMatcher(None, left, right).ratio()
+    left_tokens = " ".join(sorted(left.split()))
+    right_tokens = " ".join(sorted(right.split()))
+    token_sort = SequenceMatcher(None, left_tokens, right_tokens).ratio()
+    return {
+        "fuzzy_ratio": ratio,
+        "fuzzy_partial_ratio": ratio,
+        "fuzzy_token_sort_ratio": token_sort,
+        "fuzzy_token_set_ratio": containment_ratio_from_text(left, right),
+    }
+
+
+def containment_ratio_from_text(left: str, right: str) -> float:
+    left_tokens = set(tokens(left))
+    right_tokens = set(tokens(right))
+    return containment_score(left_tokens, right_tokens)
+
+
+def signature_similarity(left: EventSignature, right: EventSignature) -> dict[str, float]:
+    entity_jaccard = jaccard(set(left.entities), set(right.entities))
+    entity_containment = containment_score(set(left.entities), set(right.entities))
+    domain_score = soft_set_score(set(left.domains), set(right.domains))
+    metric_score = soft_set_score(set(left.metrics), set(right.metrics))
+    geography_score = soft_set_score(set(left.geographies), set(right.geographies))
+    comparator_score = comparator_compatibility_score(left.comparators, right.comparators)
+
+    return {
+        "entity_jaccard": entity_jaccard,
+        "entity_containment": entity_containment,
+        "entity_conflict": conflict_flag(left.entities, right.entities),
+        "domain_score": domain_score,
+        "domain_conflict": conflict_flag(left.domains, right.domains),
+        "metric_score": metric_score,
+        "metric_conflict": conflict_flag(left.metrics, right.metrics),
+        "geography_score": geography_score,
+        "geography_conflict": conflict_flag(left.geographies, right.geographies),
+        "comparator_score": comparator_score,
+        "comparator_conflict": comparator_conflict_flag(left.comparators, right.comparators),
+    }
+
+
+def conflict_flag(left: Iterable[str], right: Iterable[str]) -> float:
+    left_set = set(left)
+    right_set = set(right)
+    if left_set and right_set and not left_set & right_set:
+        return 1.0
+    return 0.0
+
+
+def comparator_compatibility_score(left: Iterable[str], right: Iterable[str]) -> float:
+    left_set = set(left)
+    right_set = set(right)
+    if not left_set and not right_set:
+        return 0.0
+    if left_set & right_set:
+        return 1.0
+    if left_set and right_set:
+        return 0.0
+    return 0.2
+
+
+def comparator_conflict_flag(left: Iterable[str], right: Iterable[str]) -> float:
+    left_set = set(left)
+    right_set = set(right)
+    if left_set and right_set and not left_set & right_set:
+        return 1.0
+    return 0.0
+
+
 def jaccard(left: set[str], right: set[str]) -> float:
     if not left and not right:
         return 0.0
@@ -732,6 +1224,48 @@ def soft_set_score(left: set[str], right: set[str]) -> float:
     return 0.2
 
 
+def date_compatibility_score(left: set[str], right: set[str]) -> tuple[float, float]:
+    if not left and not right:
+        return 0.0, 0.0
+    if not left or not right:
+        return 0.2, 0.0
+    conflict = specific_date_conflict(left, right)
+    if conflict:
+        left_years = {value[:4] for value in left if re.match(r"20\d{2}", value)}
+        right_years = {value[:4] for value in right if re.match(r"20\d{2}", value)}
+        if left_years & right_years:
+            return 0.45, 1.0
+        return 0.0, 1.0
+    if any_dates_compatible(left, right):
+        if left & right:
+            return 1.0, 0.0
+        return 0.75, 0.0
+
+    left_years = {value[:4] for value in left if re.match(r"20\d{2}", value)}
+    right_years = {value[:4] for value in right if re.match(r"20\d{2}", value)}
+    if left_years & right_years:
+        return 0.45, specific_date_conflict(left, right)
+    return 0.0, 1.0
+
+
+def any_dates_compatible(left: set[str], right: set[str]) -> bool:
+    return any(date_values_compatible(left_value, right_value) for left_value in left for right_value in right)
+
+
+def date_values_compatible(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    return left.startswith(f"{right}-") or right.startswith(f"{left}-")
+
+
+def specific_date_conflict(left: set[str], right: set[str]) -> float:
+    left_specific = {value for value in left if len(value) >= 7}
+    right_specific = {value for value in right if len(value) >= 7}
+    if left_specific and right_specific and not any_dates_compatible(left_specific, right_specific):
+        return 1.0
+    return 0.0
+
+
 def number_set_score(left: set[str], right: set[str]) -> float:
     if not left and not right:
         return 0.0
@@ -746,6 +1280,17 @@ def number_set_score(left: set[str], right: set[str]) -> float:
     if left and right:
         return 0.0
     return 0.2
+
+
+def number_compatibility_score(left: set[str], right: set[str]) -> tuple[float, float]:
+    score = number_set_score(left, right)
+    conflict = 0.0
+    if left and right:
+        left_bare = {value.rstrip("%") for value in left}
+        right_bare = {value.rstrip("%") for value in right}
+        if not (left & right or left_bare & right_bare):
+            conflict = 1.0
+    return score, conflict
 
 
 def agreement_bonus(
@@ -796,6 +1341,17 @@ def cosine_similarity(left: Counter[str], right: Counter[str]) -> float:
     return dot / (left_norm * right_norm)
 
 
+def vector_cosine(left: list[float], right: list[float]) -> float:
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    dot = sum(left_value * right_value for left_value, right_value in zip(left, right))
+    left_norm = math.sqrt(sum(value * value for value in left))
+    right_norm = math.sqrt(sum(value * value for value in right))
+    if left_norm == 0 or right_norm == 0:
+        return 0.0
+    return clamp(dot / (left_norm * right_norm), 0.0, 1.0)
+
+
 def weighted_average(features: Iterable[FeatureScore]) -> float:
     total_weight = 0.0
     weighted_sum = 0.0
@@ -805,6 +1361,65 @@ def weighted_average(features: Iterable[FeatureScore]) -> float:
     if total_weight == 0:
         return 0.0
     return weighted_sum / total_weight
+
+
+def heuristic_score(features: dict[str, float]) -> float:
+    weighted_sum = 0.0
+    total_weight = 0.0
+    for name, weight in DEFAULT_FEATURE_WEIGHTS.items():
+        if name in features:
+            weighted_sum += features[name] * weight
+            total_weight += weight
+
+    score = weighted_sum / total_weight if total_weight else 0.0
+    score += feature_agreement_bonus(features)
+    for name, penalty in FEATURE_PENALTIES.items():
+        score -= features.get(name, 0.0) * penalty
+    return clamp(score, 0.0, 1.0)
+
+
+def feature_agreement_bonus(features: dict[str, float]) -> float:
+    if features.get("title_token_containment", 0.0) < 0.65:
+        return 0.0
+    if features.get("title_token_jaccard", 0.0) < 0.40:
+        return 0.0
+
+    bonus = 0.03
+    if features.get("fuzzy_token_set_ratio", 0.0) >= 0.85:
+        bonus += 0.02
+    if features.get("all_text_token_jaccard", 0.0) >= 0.60:
+        bonus += 0.02
+    if features.get("date_score", 0.0) >= 0.75:
+        bonus += 0.03
+    if features.get("number_score", 0.0) >= 0.80:
+        bonus += 0.03
+    if features.get("entity_containment", 0.0) >= 0.50:
+        bonus += 0.02
+    if features.get("embedding_similarity", 0.0) >= 0.80:
+        bonus += 0.02
+    return min(bonus, 0.12)
+
+
+def score_with_model(features: dict[str, float], model: ScoringModel) -> float:
+    logit = model.intercept
+    for name in model.feature_names:
+        logit += features.get(name, 0.0) * model.weights.get(name, 0.0)
+    return sigmoid(logit)
+
+
+def feature_scores_from_values(features: dict[str, float]) -> tuple[FeatureScore, ...]:
+    scored = []
+    for name, score in sorted(features.items()):
+        weight = DEFAULT_FEATURE_WEIGHTS.get(name, -FEATURE_PENALTIES.get(name, 0.0))
+        scored.append(FeatureScore(name, score, weight))
+    return tuple(scored)
+
+
+def sigmoid(value: float) -> float:
+    if value >= 0:
+        return 1 / (1 + math.exp(-value))
+    exp_value = math.exp(value)
+    return exp_value / (1 + exp_value)
 
 
 def contradiction_penalty(left: dict[str, Any], right: dict[str, Any]) -> float:
@@ -830,17 +1445,18 @@ def date_sets_compatible(left: set[str], right: set[str]) -> bool:
 def build_explanation(
     left: dict[str, Any],
     right: dict[str, Any],
-    features: Iterable[FeatureScore],
-    bonus: float = 0.0,
+    features: dict[str, float],
 ) -> str:
     shared_tokens = sorted((left["title_tokens"] | left["tag_tokens"]) & (right["title_tokens"] | right["tag_tokens"]))
     shared_dates = sorted(left["dates"] & right["dates"])
     shared_numbers = sorted(left["numbers"] & right["numbers"])
-    top_features = sorted(features, key=lambda item: item.score * item.weight, reverse=True)[:3]
+    shared_entities = sorted(left["signature"].entities & right["signature"].entities)
+    shared_metrics = sorted(left["signature"].metrics & right["signature"].metrics)
+    top_features = top_feature_items(features, limit=4)
 
     parts = [
         "features="
-        + ",".join(f"{feature.name}:{feature.score:.2f}" for feature in top_features)
+        + ",".join(f"{name}:{score:.2f}" for name, score in top_features)
     ]
     if shared_tokens:
         parts.append("shared_tokens=" + ",".join(shared_tokens[:8]))
@@ -848,9 +1464,28 @@ def build_explanation(
         parts.append("shared_dates=" + ",".join(shared_dates[:5]))
     if shared_numbers:
         parts.append("shared_numbers=" + ",".join(shared_numbers[:5]))
-    if bonus:
-        parts.append(f"agreement_bonus={bonus:.2f}")
+    if shared_entities:
+        parts.append("shared_entities=" + ",".join(shared_entities[:5]))
+    if shared_metrics:
+        parts.append("shared_metrics=" + ",".join(shared_metrics[:5]))
+    conflicts = [
+        name
+        for name in sorted(FEATURE_PENALTIES)
+        if features.get(name, 0.0) >= 1.0
+    ]
+    if conflicts:
+        parts.append("conflicts=" + ",".join(conflicts))
     return "; ".join(parts)
+
+
+def top_feature_items(features: dict[str, float], limit: int) -> list[tuple[str, float]]:
+    positive = [
+        (name, score, DEFAULT_FEATURE_WEIGHTS.get(name, 0.0) * score)
+        for name, score in features.items()
+        if name in DEFAULT_FEATURE_WEIGHTS
+    ]
+    positive.sort(key=lambda item: item[2], reverse=True)
+    return [(name, score) for name, score, _ in positive[:limit]]
 
 
 def keep_top_k(results: list[MatchResult], top_k: int) -> list[MatchResult]:
@@ -938,6 +1573,24 @@ def infer_output_format(output: str | None) -> str:
     return "json"
 
 
+def load_scoring_model(path: Path) -> ScoringModel:
+    with path.open(encoding="utf-8") as handle:
+        payload = json.load(handle)
+
+    weights_payload = payload.get("weights", {})
+    if not isinstance(weights_payload, dict):
+        raise ValueError(f"{path}: model weights must be an object")
+
+    feature_names = tuple(payload.get("features") or sorted(weights_payload))
+    return ScoringModel(
+        feature_names=feature_names,
+        weights={str(key): float(value) for key, value in weights_payload.items()},
+        intercept=float(payload.get("intercept", 0.0)),
+        threshold=maybe_float(payload.get("threshold")),
+        review_threshold=maybe_float(payload.get("review_threshold")),
+    )
+
+
 def result_to_row(result: MatchResult) -> dict[str, Any]:
     return {
         "label": result.label,
@@ -972,6 +1625,12 @@ def first_present(
         if key in record and record[key] not in (None, ""):
             return record[key]
     return default
+
+
+def maybe_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    return float(value)
 
 
 def parse_listish(value: Any) -> list[str]:

@@ -1,6 +1,9 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from event_matcher import Event, find_matches, score_pair
+from event_matcher import Event, extract_pair_features, find_matches, load_scoring_model, score_pair
 
 
 class EventMatcherTests(unittest.TestCase):
@@ -58,6 +61,60 @@ class EventMatcherTests(unittest.TestCase):
 
         self.assertEqual(len(matches), 1)
         self.assertTrue(matches[0].cluster_id.startswith("C"))
+
+    def test_structured_conflict_keeps_same_topic_non_match_low(self):
+        left = Event(
+            source="kalshi",
+            event_id="president",
+            title="Will Donald Trump win the 2024 US presidential election?",
+            date_fields=("2024-11-05",),
+        )
+        right = Event(
+            source="polymarket",
+            event_id="senate",
+            title="Republicans win control of the Senate in 2024?",
+            date_fields=("2024-11-05",),
+        )
+
+        result = score_pair(left, right, threshold=0.78, review_threshold=0.62)
+
+        self.assertEqual(result.label, "no_match")
+        self.assertLess(result.score, 0.62)
+        self.assertIn("conflicts=entity_conflict", result.explanation)
+
+    def test_month_mismatch_sets_date_conflict(self):
+        left = Event("kalshi", "mar", "Will CPI be above 3% in March 2025?")
+        right = Event("polymarket", "apr", "US CPI > 3% for April 2025?")
+
+        features = extract_pair_features(left, right)
+
+        self.assertEqual(features["date_conflict"], 1.0)
+        self.assertLess(features["date_score"], 1.0)
+
+    def test_json_model_can_score_without_sklearn_runtime(self):
+        payload = {
+            "features": ["title_token_jaccard"],
+            "weights": {"title_token_jaccard": 5.0},
+            "intercept": -2.0,
+            "threshold": 0.7,
+            "review_threshold": 0.4,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            model = load_scoring_model(path)
+
+        left = Event("kalshi", "a", "Donald Trump wins 2024 election")
+        right = Event("polymarket", "b", "Donald Trump wins 2024 election")
+        result = score_pair(
+            left,
+            right,
+            threshold=model.threshold or 0.7,
+            review_threshold=model.review_threshold or 0.4,
+            scoring_model=model,
+        )
+
+        self.assertEqual(result.label, "match")
 
 
 if __name__ == "__main__":

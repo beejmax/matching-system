@@ -1,0 +1,2 @@
+rapidfuzz>=3.9
+scikit-learn>=1.4

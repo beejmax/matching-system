@@ -1,5 +1,6 @@
 {"source":"kalshi","event_id":"KXPRESTRUMP-24","title":"Will Donald Trump win the 2024 US presidential election?","tags":["Politics","Elections"],"end_date":"2024-11-05"}
 {"source":"polymarket","event_id":"0xtrump2024","question":"Donald Trump wins 2024 U.S. Presidential Election?","tags":["Politics"],"resolution_date":"2024-11-05"}
+{"source":"polymarket","event_id":"0xsenate2024","question":"Republicans win control of the Senate in 2024?","tags":["Politics"],"resolution_date":"2024-11-05"}
 {"source":"kalshi","event_id":"KXCPIYOY-25MAR-T3","title":"Will CPI inflation be above 3.0% in March 2025?","tags":["Economics","Inflation"],"date":"2025-03"}
 {"source":"polymarket","event_id":"0xcpi-mar-2025","title":"US CPI YoY > 3% for Mar 2025?","tags":["Economy"],"resolution_date":"2025-03-31"}
 {"source":"polymarket","event_id":"0xnfl-2025","title":"Will the Chiefs win the 2025 Super Bowl?","tags":["Sports","NFL"],"resolution_date":"2025-02-09"}
